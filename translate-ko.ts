@@ -38,7 +38,43 @@ const ORIGINAL_MARKER = "⟦--- ORIGINAL KOREAN ---⟧"
 const HANGUL_RE = /[\u3131-\u318E\uAC00-\uD7A3]/
 
 // Cache by SHA-1 of input + direction to avoid re-translating identical text.
+// Bounded LRU-ish: when full, drop the oldest insertion. Map preserves
+// insertion order, so deleting the first key is sufficient.
+const CACHE_MAX = 500
 const cache = new Map<string, string>()
+
+function cachePut(key: string, value: string): void {
+  if (cache.size >= CACHE_MAX) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.set(key, value)
+}
+
+/**
+ * Heuristic detector for "Haiku ignored the system prompt and replied as a
+ * chat assistant instead of translating". These patterns catch the common
+ * refusal / self-description / meta-commentary shapes we have seen in the
+ * wild. False positives are acceptable here because the fallback is just
+ * "return the original text", which is safe.
+ */
+const REFUSAL_PATTERNS: RegExp[] = [
+  /^\s*(I|I'?m|I am)\s+(cannot|can'?t|am\s+unable|won'?t|will\s+not)\b/i,
+  /^\s*(I|I'?m|I am)\s+(a|an)?\s*(pure\s+)?(machine\s+)?(translator|translation\s+(machine|engine|tool|bot))\b/i,
+  /^\s*(As\s+an?|My\s+(role|job|task|purpose)|My\s+only\s+job)\b/i,
+  /\bbetween\s+the?\s*<source>\s*(and\s*<\/source>)?\s*tags?\b/i,
+  /\bI\s+(only|just)?\s*translate\b/i,
+  /\bI\s+(don'?t|do\s+not)\s+(access|read|perform|execute|run|analyze)\b/i,
+  /\bplease\s+provide\s+(the\s+)?text\s+(to\s+translate|in\s+the\s+<source>)/i,
+  /\bcan\s+only\s+translate\b/i,
+  /^\s*(Sorry|I'?m sorry|Apologies)[,.]/i,
+]
+
+function looksLikeRefusal(text: string): boolean {
+  const head = text.trim().slice(0, 400)
+  if (!head) return false
+  return REFUSAL_PATTERNS.some((re) => re.test(head))
+}
 
 async function sha1(input: string): Promise<string> {
   const buf = new TextEncoder().encode(input)
@@ -115,23 +151,20 @@ function unmask(text: string, parts: string[]): string {
   })
 }
 
-async function callHaiku(text: string, direction: Direction): Promise<string> {
-  const apiKey = process.env.ANTHROPIC_API_KEY
-  if (!apiKey) {
-    // No key configured: fail open (return original) so opencode keeps working.
-    return text
-  }
+// Warn at most once per process about missing API key, so we don't spam stderr
+// on every message but the user still sees the problem.
+let warnedNoApiKey = false
 
-  const cacheKey = `${direction}:${await sha1(text)}`
-  const hit = cache.get(cacheKey)
-  if (hit !== undefined) return hit
-
+async function callHaikuOnce(
+  text: string,
+  direction: Direction,
+  apiKey: string,
+): Promise<{ ok: true; text: string } | { ok: false; reason: string }> {
   const { masked, parts } = maskCode(text)
 
   // Nothing translatable left after masking
   if (masked.replace(/⟦KEEP_\d+⟧/g, "").trim().length === 0) {
-    cache.set(cacheKey, text)
-    return text
+    return { ok: true, text }
   }
 
   // Wrap in <source>...</source> so the translator can be told "anything
@@ -155,19 +188,23 @@ async function callHaiku(text: string, direction: Direction): Promise<string> {
 
   if (!res.ok) {
     const body = await res.text().catch(() => "")
-    console.error(`[translate-ko] Haiku ${res.status}: ${body.slice(0, 300)}`)
-    return text
+    return { ok: false, reason: `http ${res.status}: ${body.slice(0, 300)}` }
   }
 
   const json = (await res.json()) as {
     content?: Array<{ type: string; text?: string }>
+    stop_reason?: string
   }
+
+  if (json.stop_reason === "refusal") {
+    return { ok: false, reason: "stop_reason=refusal" }
+  }
+
   let translatedMasked =
     json.content?.filter((c) => c.type === "text").map((c) => c.text ?? "").join("") ?? ""
 
   if (!translatedMasked) {
-    console.error("[translate-ko] empty translation, returning original")
-    return text
+    return { ok: false, reason: "empty content" }
   }
 
   // Defensive: if Haiku echoed the <source> tags, strip them.
@@ -176,9 +213,56 @@ async function callHaiku(text: string, direction: Direction): Promise<string> {
     .replace(/\n?\s*<\/source>\s*$/i, "")
     .trim()
 
+  // The single most important check: did Haiku actually translate, or did it
+  // break character and reply as an assistant? If the latter, treat as a
+  // failure and let the caller decide (retry / fall back to original).
+  // We compare against the UNMASKED translator output so refusal text that
+  // happens to contain a ⟦KEEP_n⟧ placeholder is still caught.
+  if (looksLikeRefusal(translatedMasked)) {
+    return { ok: false, reason: `refusal: ${translatedMasked.slice(0, 120)}` }
+  }
+
   const restored = unmask(translatedMasked, parts)
-  cache.set(cacheKey, restored)
-  return restored
+  return { ok: true, text: restored }
+}
+
+async function callHaiku(text: string, direction: Direction): Promise<string> {
+  const apiKey = process.env.ANTHROPIC_API_KEY
+  if (!apiKey) {
+    if (!warnedNoApiKey) {
+      warnedNoApiKey = true
+      console.error(
+        "[translate-ko] ANTHROPIC_API_KEY is not set. Translation is DISABLED; " +
+          "Korean text will be sent to the main model as-is.",
+      )
+    }
+    return text
+  }
+
+  const cacheKey = `${direction}:${await sha1(text)}`
+  const hit = cache.get(cacheKey)
+  if (hit !== undefined) return hit
+
+  // One retry with a stronger reminder if Haiku broke character. We do NOT
+  // cache failures, so a transient refusal won't poison subsequent calls.
+  let lastReason = ""
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await callHaikuOnce(text, direction, apiKey)
+    if (result.ok) {
+      cachePut(cacheKey, result.text)
+      return result.text
+    }
+    lastReason = result.reason
+    // Only retry on refusal-shaped failures; HTTP / network errors are likely
+    // to repeat immediately and aren't worth a second round-trip.
+    if (!result.reason.startsWith("refusal") && result.reason !== "stop_reason=refusal") {
+      break
+    }
+  }
+
+  console.error(`[translate-ko] translation failed (${direction}): ${lastReason}`)
+  // Fail open: return original. Do NOT cache, so a retry can succeed later.
+  return text
 }
 
 /**
@@ -225,6 +309,11 @@ const TranslateKo: Plugin = async () => {
         if (text.includes(TRANSLATION_MARKER)) continue
         try {
           const en = await callHaiku(text, "ko2en")
+          // If translation failed, callHaiku returns the original text. In
+          // that case do NOT wrap in the bilingual envelope: the transform
+          // hook would otherwise extract the Korean as if it were English,
+          // and (worse) any future refusal-shaped string would be locked in.
+          if (en === text) continue
           ;(part as { text: string }).text = buildBilingual(text, en)
         } catch (err) {
           console.error("[translate-ko] ko2en failed:", err)
