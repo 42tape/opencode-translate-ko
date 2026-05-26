@@ -1,36 +1,35 @@
 # opencode-translate-ko
 
-Korean ↔ English translation bridge for [opencode](https://opencode.ai).
+[opencode](https://opencode.ai)용 한국어 ↔ 영어 번역 브릿지 플러그인입니다.
 
-You type in Korean. The plugin translates your message to English before
-sending it to the main model (so the model gets cleaner English context),
-then translates the model's English reply back to Korean before showing it
-to you.
+한국어로 입력하면 메인 모델에 전달되기 전에 영어로 번역하고(모델은 깔끔한
+영어 컨텍스트만 받음), 모델의 영어 응답은 사용자에게 보이기 전에 다시
+한국어로 번역합니다.
 
 ```
-You (Korean)
-   │ chat.message hook → Anthropic Haiku → English
+사용자 (한국어)
+   │ chat.message 훅 → Anthropic Haiku → 영어
    ▼
-Main model (e.g. opencode/claude-opus-4-7)  ← sees English only
+메인 모델 (예: opencode/claude-opus-4-7)  ← 영어만 처리
    │
-   ▼ experimental.text.complete hook → Anthropic Haiku → Korean
-You (Korean)
+   ▼ experimental.text.complete 훅 → Anthropic Haiku → 한국어
+사용자 (한국어)
 ```
 
-Code blocks, inline code, and URLs are masked before translation and
-restored after, so the translator never rewrites your code.
+코드 블록, 인라인 코드, URL은 번역 전에 플레이스홀더로 마스킹했다가
+번역 후 복원되므로, 번역기가 코드를 변형시키지 않습니다.
 
-## Requirements
+## 요구 사항
 
 - opencode `>= 1.15`
-- An Anthropic API key (used only for translation, via `claude-haiku-4-5`)
+- Anthropic API 키 (번역에만 사용, `claude-haiku-4-5` 모델)
 
-The main coding model is whatever you already have configured in opencode
-(e.g. `opencode/claude-opus-4-7`). The plugin does not change it.
+메인 코딩 모델은 opencode에 이미 설정해둔 모델(예: `opencode/claude-opus-4-7`)을
+그대로 사용합니다. 플러그인이 변경하지 않습니다.
 
-## Installation
+## 설치
 
-1. Save the plugin file to your global opencode plugins directory:
+1. 플러그인 파일을 글로벌 플러그인 디렉토리에 저장합니다:
 
    ```sh
    mkdir -p ~/.config/opencode/plugins
@@ -38,10 +37,10 @@ The main coding model is whatever you already have configured in opencode
      -o ~/.config/opencode/plugins/translate-ko.ts
    ```
 
-   Or for a single project, save it to `.opencode/plugins/translate-ko.ts`
-   in the project root.
+   특정 프로젝트에서만 쓰려면 프로젝트 루트의 `.opencode/plugins/translate-ko.ts`에
+   저장하세요.
 
-2. Install the plugin SDK in your opencode config directory (one-time):
+2. opencode 설정 디렉토리에 플러그인 SDK를 설치합니다 (최초 1회):
 
    ```sh
    cd ~/.config/opencode
@@ -49,29 +48,28 @@ The main coding model is whatever you already have configured in opencode
    npm install @opencode-ai/plugin
    ```
 
-3. Set your Anthropic API key:
+3. Anthropic API 키를 설정합니다:
 
    ```sh
    export ANTHROPIC_API_KEY=sk-ant-...
    ```
 
-   Add it to your shell rc file (`~/.zshrc`, `~/.bashrc`) to persist.
+   영구적으로 적용하려면 `~/.zshrc` 또는 `~/.bashrc`에 추가하세요.
 
-4. Restart opencode.
+4. opencode를 재시작합니다.
 
-That's it. opencode auto-loads any `.ts` / `.js` file under
-`~/.config/opencode/plugins/` or `.opencode/plugins/` at startup.
+끝입니다. opencode는 시작 시 `~/.config/opencode/plugins/` 또는
+`.opencode/plugins/` 아래의 모든 `.ts` / `.js` 파일을 자동으로 로드합니다.
 
-## Notes
+## 참고 사항
 
-- Every user message and every assistant text reply is sent to Anthropic
-  Haiku for translation. This adds extra token cost on top of your main
-  model usage.
-- If `ANTHROPIC_API_KEY` is not set, the plugin silently passes text
-  through untranslated — opencode keeps working, just without translation.
-- If the assistant reply already contains any Hangul, the en→ko step is
-  skipped to avoid double-translating mixed text.
+- 모든 사용자 입력과 모든 어시스턴트 응답이 Anthropic Haiku로 전송되어
+  번역됩니다. 메인 모델 사용량과 별개로 추가 토큰 비용이 발생합니다.
+- `ANTHROPIC_API_KEY`가 설정되어 있지 않으면 플러그인은 조용히 원문을
+  그대로 통과시킵니다 — opencode는 정상 작동하고, 번역만 안 됩니다.
+- 어시스턴트 응답에 한글이 단 한 글자라도 섞여 있으면 영어→한국어 번역
+  단계는 건너뜁니다 (혼합 텍스트의 이중 번역 방지).
 
-## License
+## 라이선스
 
-[The Unlicense](./LICENSE) — public domain, do whatever you want.
+[The Unlicense](./LICENSE) — 퍼블릭 도메인, 자유롭게 사용하세요.
